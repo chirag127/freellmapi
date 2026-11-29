@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Loader2 } from 'lucide-react'
 import { apiFetch, setToken, UNAUTHORIZED_EVENT, type ApiError } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { FieldError } from '@/components/ui/field-error'
 import { Input } from '@/components/ui/input'
+import { PasswordInput } from '@/components/ui/password-input'
 import { Label } from '@/components/ui/label'
 import { isEmail } from '@/lib/validate'
 import { useI18n } from '@/i18n'
@@ -29,17 +31,29 @@ function desktopSessionBridge(): (() => Promise<string>) | null {
     : null
 }
 
+// The same dashboard opened in a normal browser tab on a desktop install has no
+// preload bridge, so the server mints the session instead (#1399). It only
+// does so for a request from this computer, and says so through `desktop` on
+// /api/auth/status; web and Docker installs never set it and keep their login.
+async function browserDesktopSession(): Promise<string> {
+  const res = await apiFetch<{ token: string }>('/api/auth/desktop-session', { method: 'POST' })
+  return res.token
+}
+
 interface AuthStatus {
   needsSetup: boolean
   authenticated: boolean
   email: string | null
+  desktop?: boolean
 }
 
 function Centered({ children }: { children: ReactNode }) {
+  // dvh, not vh: on mobile the collapsing URL bar and the software keyboard both
+  // change the viewport, and 100vh leaves the card parked mid-scroll.
   return (
-    <div className="min-h-screen flex items-center justify-center bg-background px-4">
+    <main className="min-h-dvh flex items-center justify-center bg-background px-4 py-10">
       <div className="w-full max-w-sm">{children}</div>
-    </div>
+    </main>
   )
 }
 
@@ -60,10 +74,13 @@ function AuthForm({ mode, onAuthed }: { mode: 'setup' | 'login'; onAuthed: () =>
 
   // Inline field feedback; the server stays authoritative. Only the setup form
   // enforces the password minimum client-side (an existing password of any
-  // length must still be able to log in).
+  // length must still be able to log in). The same goes for the email shape:
+  // the desktop app's hidden account is `desktop@localhost` (no TLD), which
+  // the login route accepts on purpose (server/src/routes/auth.ts), so a
+  // browser tab must be able to submit it after a password reset (#1250).
   const emailError = !email.trim()
     ? t('validation.required')
-    : !isEmail(email)
+    : isSetup && !isEmail(email)
       ? t('validation.email')
       : null
   const passwordError = !password
@@ -71,6 +88,9 @@ function AuthForm({ mode, onAuthed }: { mode: 'setup' | 'login'; onAuthed: () =>
     : isSetup && password.length < PASSWORD_MIN
       ? t('validation.passwordMin', { min: PASSWORD_MIN })
       : null
+
+  const showEmailError = attempted && !!emailError
+  const showPasswordError = attempted && !!passwordError
 
   async function submit(e: React.FormEvent) {
     e.preventDefault()
@@ -104,7 +124,7 @@ function AuthForm({ mode, onAuthed }: { mode: 'setup' | 'login'; onAuthed: () =>
   }
 
   if (showForgot && !isSetup) {
-    return <ForgotPasswordForm onBack={() => setShowForgot(false)} />
+    return <ForgotPasswordForm onBack={() => setShowForgot(false)} onAuthed={onAuthed} />
   }
 
   return (
@@ -114,38 +134,40 @@ function AuthForm({ mode, onAuthed }: { mode: 'setup' | 'login'; onAuthed: () =>
         <span className="font-semibold tracking-tight text-sm">FreeLLMAPI</span>
       </div>
       <div className="rounded-3xl border bg-card p-6">
-        <h1 className="text-base font-medium">{isSetup ? t('auth.createYourAccount') : t('auth.signIn')}</h1>
-        <p className="text-xs text-muted-foreground mt-1 mb-4">
+        <h1 className="text-lg font-semibold tracking-tight">{isSetup ? t('auth.createYourAccount') : t('auth.signIn')}</h1>
+        <p className="text-sm text-muted-foreground mt-1.5 mb-6">
           {isSetup
             ? t('auth.setupDescription')
             : t('auth.loginDescription')}
         </p>
-        <form onSubmit={submit} className="space-y-3" noValidate>
+        <form onSubmit={submit} className="space-y-4" noValidate>
           <div className="space-y-1.5">
             <Label className="text-xs" htmlFor="auth-email">{t('auth.email')}</Label>
             <Input
               id="auth-email"
               type="email"
               autoComplete="username"
+              autoFocus
               value={email}
               onChange={e => setEmail(e.target.value)}
               placeholder={t('auth.emailPlaceholder')}
-              aria-invalid={attempted && !!emailError}
+              aria-invalid={showEmailError}
+              aria-describedby={showEmailError ? 'auth-email-error' : undefined}
             />
-            {attempted && <FieldError error={emailError} />}
+            {attempted && <FieldError id="auth-email-error" error={emailError} />}
           </div>
           <div className="space-y-1.5">
             <Label className="text-xs" htmlFor="auth-password">{t('auth.password')}</Label>
-            <Input
+            <PasswordInput
               id="auth-password"
-              type="password"
               autoComplete={isSetup ? 'new-password' : 'current-password'}
               value={password}
               onChange={e => setPassword(e.target.value)}
               placeholder={isSetup ? t('auth.passwordPlaceholderSetup') : t('auth.passwordPlaceholderLogin')}
-              aria-invalid={attempted && !!passwordError}
+              aria-invalid={showPasswordError}
+              aria-describedby={showPasswordError ? 'auth-password-error' : undefined}
             />
-            {attempted && <FieldError error={passwordError} />}
+            {attempted && <FieldError id="auth-password-error" error={passwordError} />}
           </div>
           {isSetup && codeRequired && (
             <div className="space-y-1.5">
@@ -157,12 +179,20 @@ function AuthForm({ mode, onAuthed }: { mode: 'setup' | 'login'; onAuthed: () =>
                 value={setupCode}
                 onChange={e => setSetupCode(e.target.value)}
                 placeholder={t('auth.setupCodePlaceholder')}
+                aria-describedby="auth-setup-code-hint"
               />
-              <p className="text-xs text-muted-foreground">{t('auth.setupCodeHint')}</p>
+              <p id="auth-setup-code-hint" className="text-xs text-muted-foreground">{t('auth.setupCodeHint')}</p>
             </div>
           )}
-          {error && <p className="text-destructive text-xs">{error}</p>}
-          <Button type="submit" className="w-full" disabled={busy}>
+          {/* A server rejection is the one error nobody can predict; it gets the same
+              announcement and the same visual weight as the inline field errors. */}
+          {error && (
+            <p role="alert" className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              {error}
+            </p>
+          )}
+          <Button type="submit" className="w-full h-10" disabled={busy}>
+            {busy && <Loader2 className="animate-spin" aria-hidden />}
             {busy ? (isSetup ? t('auth.creating') : t('auth.signingIn')) : isSetup ? t('auth.createAccount') : t('auth.signIn')}
           </Button>
         </form>
@@ -184,7 +214,7 @@ function AuthForm({ mode, onAuthed }: { mode: 'setup' | 'login'; onAuthed: () =>
 
 type ForgotStep = 'request' | 'reset' | 'done'
 
-function ForgotPasswordForm({ onBack }: { onBack: () => void }) {
+function ForgotPasswordForm({ onBack, onAuthed }: { onBack: () => void; onAuthed: () => void }) {
   const { t } = useI18n()
   const [step, setStep] = useState<ForgotStep>('request')
   const [resetCode, setResetCode] = useState('')
@@ -222,10 +252,17 @@ function ForgotPasswordForm({ onBack }: { onBack: () => void }) {
     setBusy(true)
     setError('')
     try {
-      await apiFetch('/api/auth/reset-password', {
+      const res = await apiFetch<{ token?: string }>('/api/auth/reset-password', {
         method: 'POST',
         body: JSON.stringify({ resetCode: resetCode.trim(), newPassword }),
       })
+      // The server signs the operator in after a reset, so nobody has to
+      // remember which email the account uses (#1477).
+      if (res.token) {
+        setToken(res.token)
+        onAuthed()
+        return
+      }
       setStep('done')
     } catch (err) {
       setError((err as Error).message)
@@ -272,9 +309,8 @@ function ForgotPasswordForm({ onBack }: { onBack: () => void }) {
             </div>
             <div className="space-y-1.5">
               <Label className="text-xs" htmlFor="reset-new-password">{t('auth.newPassword')}</Label>
-              <Input
+              <PasswordInput
                 id="reset-new-password"
-                type="password"
                 autoComplete="new-password"
                 value={newPassword}
                 onChange={e => setNewPassword(e.target.value)}
@@ -374,9 +410,8 @@ export function ChangeCredentialsModal({ mode, onClose }: ChangeCredentialsModal
         <form onSubmit={submit} className="space-y-3 mt-4" noValidate>
           <div className="space-y-1.5">
             <Label className="text-xs" htmlFor="cred-current-password">{t('auth.currentPassword')}</Label>
-            <Input
+            <PasswordInput
               id="cred-current-password"
-              type="password"
               autoComplete="current-password"
               value={currentPassword}
               onChange={e => setCurrentPassword(e.target.value)}
@@ -389,15 +424,22 @@ export function ChangeCredentialsModal({ mode, onClose }: ChangeCredentialsModal
             <Label className="text-xs" htmlFor="cred-new-value">
               {isPassword ? t('auth.newPassword') : t('auth.newEmail')}
             </Label>
-            <Input
+            {isPassword ? <PasswordInput
               id="cred-new-value"
-              type={isPassword ? 'password' : 'email'}
-              autoComplete={isPassword ? 'new-password' : 'email'}
+              autoComplete="new-password"
               value={newValue}
               onChange={e => setNewValue(e.target.value)}
-              placeholder={isPassword ? t('auth.passwordPlaceholderSetup') : t('auth.emailPlaceholder')}
+              placeholder={t('auth.passwordPlaceholderSetup')}
               aria-invalid={attempted && !!newValueError}
-            />
+            /> : <Input
+              id="cred-new-value"
+              type="email"
+              autoComplete="email"
+              value={newValue}
+              onChange={e => setNewValue(e.target.value)}
+              placeholder={t('auth.emailPlaceholder')}
+              aria-invalid={attempted && !!newValueError}
+            />}
             {attempted && <FieldError error={newValueError} />}
           </div>
           {error && <p className="text-destructive text-xs">{error}</p>}
@@ -435,7 +477,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
   // Desktop self-repair: one attempt at a time, and none after the shell has
   // handed back a session the server still rejects — a broken install shows a
   // message instead of looping.
-  const desktopSession = desktopSessionBridge()
+  const desktopSession = desktopSessionBridge() ?? (data?.desktop ? browserDesktopSession : null)
   const desktopNeedsSession = !!desktopSession && !!data && (data.needsSetup || !data.authenticated)
   const repairing = useRef(false)
   const [repairFailed, setRepairFailed] = useState(false)
@@ -465,11 +507,20 @@ export function AuthGate({ children }: { children: ReactNode }) {
     refetch()
   }
 
-  if (isLoading) return <Centered><p className="text-sm text-muted-foreground text-center">{t('auth.loading')}</p></Centered>
+  if (isLoading) {
+    return (
+      <Centered>
+        <p className="flex items-center justify-center gap-2 text-sm text-muted-foreground">
+          <Loader2 className="size-3.5 animate-spin" aria-hidden />
+          {t('auth.loading')}
+        </p>
+      </Centered>
+    )
+  }
   if (isError || !data) {
     return (
       <Centered>
-        <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-xs text-destructive">
+        <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-xs text-destructive">
           {t('auth.serverUnreachableBefore')}<code className="font-mono">npm run dev</code>{t('auth.serverUnreachableAfter')}
         </div>
       </Centered>
@@ -480,13 +531,13 @@ export function AuthGate({ children }: { children: ReactNode }) {
     if (repairFailed) {
       return (
         <Centered>
-          <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-xs text-destructive">
+          <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-xs text-destructive">
             {t('auth.desktopSessionFailed')}
           </div>
         </Centered>
       )
     }
-    return <Centered><p className="text-sm text-muted-foreground text-center">{t('auth.loading')}</p></Centered>
+    return <Centered><p className="flex items-center justify-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-3.5 animate-spin" aria-hidden />{t('auth.loading')}</p></Centered>
   }
   if (data.needsSetup) return <AuthForm mode="setup" onAuthed={onAuthed} />
   if (!data.authenticated) return <AuthForm mode="login" onAuthed={onAuthed} />

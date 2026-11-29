@@ -66,7 +66,7 @@ headerSent = false
    - `undecided` + `!wantsTools` OR `!couldBecomeDialectMarker` OR `heldText > 256` → `passthrough`, flush headers, stream
    - `passthrough` → forward immediately (strip tool_calls from delta, re-emit complete at end)
    - `dialect` → keep buffering
-9. **Empty chunks** (role/keep-alive/reasoning-only): held in `preamble` until flush.
+9. **Empty chunks** (role/keep-alive/reasoning-only): held in `preamble` until flush. Reasoning that runs past `REASONING_HOLD_MAX_MS` (15s) flushes headers early and then streams live, so idle-watchdog clients stay connected (#1642); a failure after that is a mid-stream error.
 
 **Stream end (clean):**
 
@@ -231,7 +231,6 @@ Thin adapter over shared fallback loop:
 | `rememberReasoning(sessionKey, modelKey, reasoning)` | Store per-session trace |
 | `rescueInlineToolCalls(text, tools)` | Convert inline dialect → structured `tool_calls` |
 | `repairToolArguments(args, schemas)` | Fix double-encoded JSON against request schemas |
-| `truncateMessagesForGithub(messages)` | Trim history to GitHub Models input ceiling |
 | `normalizeOutboundContent(chunk)` | Provider-specific response normalization |
 | `sanitizeResponse(chunk)` | Redact secrets from streamed frames |
 
@@ -253,7 +252,8 @@ Thin adapter over shared fallback loop:
 
 ## 13. Response Cache (Opt-In)
 
-- **Scope**: non-streaming only, cacheable temperature (`temperature ≤ 1` or unset), `X-FreeLLM-Cache: on` or `RESPONSE_CACHE=1`.
+- **Scope**: streaming and non-streaming, cacheable temperature (`temperature ≤ 1` or unset), `X-FreeLLM-Cache: on` or `RESPONSE_CACHE=1`.
 - **Key**: SHA-256 over canonical request (model, messages, all sampling params, tools, stop, response_format, n, seed, penalties, logit_bias, logprobs, top_logprobs, reasoning_effort, compression).
-- **Store**: in-memory LRU, TTL + temperature gates.
-- **Hit**: returns cached body, `X-Routed-Via: cache`, `X-FreeLLM-Cache: HIT`, **zero provider quota consumed**.
+- **Store**: in-memory LRU, TTL + temperature gates. Two stores — JSON bodies (persisted to SQLite) and streaming SSE (memory-only) — sharing one `RESPONSE_CACHE_MAX_ENTRIES` budget; `entries` in the stats counts both.
+- **Hit**: returns cached body, `X-Routed-Via: cache`, `X-FreeLLM-Cache: HIT`, **zero provider quota consumed**. A streaming hit replays the stored SSE byte for byte.
+- **Streaming store**: frames are buffered only when the request is cacheable (nothing is retained with the cache off) and dropped past a 2 MB replay ceiling. A truncated (`finish_reason: length`), errored, or aborted stream is never stored.
