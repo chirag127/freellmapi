@@ -116,6 +116,18 @@ export function inferPoolForPlatform(platform: Platform, modelId?: string | null
   if (platform === 'groq') return 'groq::account';
   if (platform === 'cerebras') return 'cerebras::shared';
   if (platform === 'sail') return 'sail::monthly-credit';
+  if (platform === 'aclide') return 'aclide::monthly-credit';
+  if (platform === 'speka') return 'speka::monthly-credit';
+  if (platform === 'apinex') return 'apinex::daily-free';
+  // onomeo: one 30-calls/5-hour account allowance across every free model,
+  // so one pool (issue #1460).
+  if (platform === 'onomeo') return 'onomeo::five-hour-free';
+  // IteraCompute: one 30M-token monthly account allowance across every free
+  // model (input + output combined), so one pool (issue #1649).
+  if (platform === 'iteracompute') return 'iteracompute::monthly-free';
+  if (platform === 'plugsky') return 'plugsky::fair-use';
+  if (platform === 'inferbase') return 'inferbase::managed-free';
+  if (platform === 'simplellm') return 'simplellm::free';
   if (platform === 'electronhub') return normalizedModelId.endsWith(':free') ? 'electronhub::daily-free' : 'electronhub::weekly-credit';
   if (platform === 'experiential') return 'experiential::monthly-credit';
   if (platform === 'router9') return 'router9::monthly-credit';
@@ -123,12 +135,16 @@ export function inferPoolForPlatform(platform: Platform, modelId?: string | null
   if (platform === 'clod') return 'clod::daily-free';
   if (platform === 'speechify') return 'speechify::monthly-characters';
   if (platform === 'blaze') return 'blaze::daily-free';
+  if (platform === 'lucidity') return 'lucidity::daily-free';
+  if (platform === 'airforce') return 'airforce::daily-free';
+  if (platform === 'dreamprompting') return 'dreamprompting::daily-free';
+  if (platform === 'waterfall') return 'waterfall::community-free';
+  if (platform === 'logfare') return 'logfare::fair-use';
   if (platform === 'bai') return 'bai::promo';
   if (platform === 'radeon') return 'radeon::daily-free';
   if (platform === 'sambanova') return 'sambanova::shared';
   if (platform === 'nvidia') return 'nvidia::credit-pool';
   if (platform === 'mistral') return 'mistral::experiment-pool';
-  if (platform === 'github') return 'github::account';
   if (platform === 'cohere') return 'cohere::trial-pool';
   if (platform === 'cloudflare') return 'cloudflare::account';
   if (platform === 'zhipu') return 'zhipu::account';
@@ -171,8 +187,15 @@ export function inferPoolForPlatform(platform: Platform, modelId?: string | null
 }
 
 function isSharedPool(platform: Platform): boolean {
-  if (['electronhub', 'experiential', 'router9', 'septor', 'clod', 'speechify', 'blaze'].includes(platform)) return true;
-  return ['openrouter', 'google', 'groq', 'cerebras', 'sail', 'bai', 'radeon', 'sambanova', 'nvidia', 'mistral', 'github', 'cohere', 'cloudflare', 'zhipu', 'ollama', 'kilo', 'pollinations', 'llm7', 'huggingface', 'opencode', 'routeway', 'bazaarlink', 'ainative', 'aion', 'requesty', 'navy', 'nara', 'sealion', 'orcarouter', 'unorouter', 'xkiro', 'anyapi', 'modelscope', 'aihorde'].includes(platform);
+  if (platform === 'apinex') return true;
+  if (platform === 'onomeo') return true;
+  if (platform === 'iteracompute') return true;
+  if (platform === 'aclide') return true;
+  if (platform === 'speka') return true;
+  if (platform === 'plugsky') return true;
+  if (platform === 'inferbase' || platform === 'simplellm') return true;
+  if (['electronhub', 'experiential', 'router9', 'septor', 'clod', 'speechify', 'blaze', 'lucidity', 'airforce', 'dreamprompting', 'waterfall', 'logfare'].includes(platform)) return true;
+  return ['openrouter', 'google', 'groq', 'cerebras', 'sail', 'bai', 'radeon', 'sambanova', 'nvidia', 'mistral', 'cohere', 'cloudflare', 'zhipu', 'ollama', 'kilo', 'pollinations', 'llm7', 'huggingface', 'opencode', 'routeway', 'bazaarlink', 'ainative', 'aion', 'requesty', 'navy', 'nara', 'sealion', 'orcarouter', 'unorouter', 'xkiro', 'anyapi', 'modelscope', 'aihorde'].includes(platform);
 }
 
 type HeaderSpec = { metric: QuotaMetric; limit: string; remaining?: string; reset?: string; strategy?: QuotaResetStrategy };
