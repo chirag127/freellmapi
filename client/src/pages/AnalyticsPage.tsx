@@ -6,6 +6,7 @@ import {
 } from 'recharts'
 import {
   Activity,
+  Archive,
   ArrowDown,
   ArrowUp,
   Bot,
@@ -17,6 +18,7 @@ import {
   Coins,
   Gauge,
   GitBranch,
+  Globe,
   KeyRound,
   Layers,
   List,
@@ -42,6 +44,7 @@ import { sortRows, useTableSort, type SortValueFn } from '@/lib/table-sort'
 import { platformColors } from '@/lib/routing'
 import { categoryAxisProps, verticalCategoryAxisProps } from '@/lib/chart-axis'
 import { useI18n } from '@/i18n'
+import type { SearchAnalytics } from '@/lib/search'
 
 type TimeRange = '24h' | '7d' | '30d' | '90d'
 
@@ -141,6 +144,21 @@ interface SummaryResponse {
   pinHonoredRequests: number
   firstRequestAt: string | null
   lifetimeTotalRequests: number
+}
+
+interface CacheStatsResponse {
+  enabled: boolean
+  entries: number
+  // Hits carried by the entries currently held (restored from SQLite), and the
+  // provider round-trips / tokens they represent.
+  totalHits: number
+  estimatedRequestsSaved: number
+  savedTokens: number
+  // Lookups since the server started — the ratio's two halves. Kept separate
+  // from totalHits, which shrinks when entries are evicted.
+  lookupHits: number
+  lookupMisses: number
+  hitRate: number
 }
 
 interface ByPlatformRow {
@@ -306,7 +324,7 @@ function formatTokens(n?: number): string {
   return String(n)
 }
 
-function Stat({ icon: Icon, label, value, hint, className }: { icon: LucideIcon; label: string; value: string | number; hint?: string; className?: string }) {
+function Stat({ icon: Icon, label, value, sub, hint, className }: { icon: LucideIcon; label: string; value: string | number; sub?: string; hint?: string; className?: string }) {
   const card = (
     <div className="rounded-3xl border bg-card px-4 py-3">
       <div className="flex items-center justify-between gap-3">
@@ -316,6 +334,9 @@ function Stat({ icon: Icon, label, value, hint, className }: { icon: LucideIcon;
         </span>
       </div>
       <p className={`text-xl font-semibold tabular-nums mt-1 ${className ?? ''}`}>{value}</p>
+      {/* Optional second figure, so one card can carry two related numbers
+          instead of spending another slot in the summary row. */}
+      {sub ? <p className="text-[11px] text-muted-foreground tabular-nums truncate">{sub}</p> : null}
     </div>
   )
   // Same portal tooltip as the routing strategy chips. Opens BELOW the card:
@@ -542,6 +563,14 @@ export default function AnalyticsPage() {
     queryFn: () => apiFetch<SummaryResponse>(`/api/analytics/summary?range=${range}`),
   })
 
+  // Response-cache health: how often identical requests were served from memory
+  // (zero quota cost) vs. spending a free-tier slot. The cache is process-local,
+  // so these are lifetime-this-boot numbers, not range-filtered.
+  const { data: cacheStats } = useQuery({
+    queryKey: ['cache', 'stats'],
+    queryFn: () => apiFetch<CacheStatsResponse>('/api/cache/stats'),
+  })
+
   const { data: byPlatform = [] } = useQuery({
     queryKey: ['analytics', 'by-platform', range],
     queryFn: () => apiFetch<ByPlatformRow[]>(`/api/analytics/by-platform?range=${range}`),
@@ -579,6 +608,15 @@ export default function AnalyticsPage() {
   const { data: errors = [] } = useQuery({
     queryKey: ['analytics', 'errors', range],
     queryFn: () => apiFetch<RecentErrorRow[]>(`/api/analytics/errors?range=${range}`),
+  })
+
+  // Web search usage (#1174). Its two panels sit under the token chart and
+  // only appear once this install has run a search in the window; an older
+  // server without the endpoint simply has none.
+  const { data: searchStats } = useQuery({
+    queryKey: ['analytics', 'search', range],
+    queryFn: () => apiFetch<SearchAnalytics>(`/api/analytics/search?range=${range}`),
+    retry: false,
   })
 
   const { data: errorDist } = useQuery({
@@ -703,7 +741,9 @@ export default function AnalyticsPage() {
         {/* Summary stats */}
         <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-4 gap-3">
           {summaryLoading ? (
-            Array.from({ length: 8 }).map((_, i) => <Skeleton key={i} className="h-[74px] rounded-3xl" />)
+            // Same count as the cards below, cache card included, so the row
+            // does not reflow when the summary lands.
+            Array.from({ length: cacheStats?.enabled ? 9 : 8 }).map((_, i) => <Skeleton key={i} className="h-[74px] rounded-3xl" />)
           ) : (
             <>
               <Stat icon={Activity} label={t('analytics.requests')} value={summary?.totalRequests ?? 0} hint={requestsHint} />
@@ -718,6 +758,19 @@ export default function AnalyticsPage() {
                   The value is a 30-day projection; the hover hint tells the whole
                   story (actual period amount + whether it was extrapolated). */}
               <Stat icon={CircleDollarSign} label={t('analytics.estSavings')} value={`$${savings30d.toFixed(2)}`} hint={savingsHint} />
+              {/* Response-cache impact, as ONE card: hit rate with the tokens
+                  it gave back underneath. Rendered only when the cache is on,
+                  so installs that opted out neither lose a slot in this row nor
+                  see a misleading 0%. */}
+              {cacheStats?.enabled && (
+                <Stat
+                  icon={Archive}
+                  label={t('analytics.cacheHitRate')}
+                  value={`${Math.round(cacheStats.hitRate * 100)}%`}
+                  sub={t('analytics.cacheSavedTokens', { tokens: formatTokens(cacheStats.savedTokens) })}
+                  hint={t('analytics.cacheHitRateHint', { hits: cacheStats.lookupHits, misses: cacheStats.lookupMisses, requests: cacheStats.estimatedRequestsSaved })}
+                />
+              )}
             </>
           )}
         </div>
@@ -763,6 +816,49 @@ export default function AnalyticsPage() {
               )}
             </Panel>
           </div>
+
+          {searchStats && searchStats.total > 0 && (
+            <>
+              <Panel icon={Globe} title={t('search.analyticsByEngine')}>
+                <div className="space-y-2.5">
+                  {searchStats.byEngine
+                    .slice()
+                    .sort((a, b) => b.count - a.count)
+                    .map(row => {
+                      const max = Math.max(...searchStats.byEngine.map(r => r.count), 1)
+                      const platform = row.engineId.split('-')[0]
+                      return (
+                        <div key={row.engineId} className="flex items-center gap-3 text-xs">
+                          <span className="w-24 shrink-0 truncate text-muted-foreground" title={row.engineId}>{row.displayName}</span>
+                          <div className="h-2.5 flex-1 overflow-hidden rounded-full bg-muted">
+                            <div
+                              className="h-full rounded-full"
+                              style={{ width: `${(row.count / max) * 100}%`, backgroundColor: platformColors[platform] ?? primaryFill }}
+                            />
+                          </div>
+                          <span className="w-10 shrink-0 text-right tabular-nums">{row.count}</span>
+                        </div>
+                      )
+                    })}
+                </div>
+              </Panel>
+              <Panel icon={Activity} title={t('search.analyticsSummary')}>
+                <div className="grid grid-cols-2 gap-3">
+                  {[
+                    { label: t('search.analyticsSearches'), value: String(searchStats.total) },
+                    { label: t('analytics.successRate'), value: `${Math.round(searchStats.successRate * 10) / 10}%` },
+                    { label: t('analytics.avgLatency'), value: `${Math.round(searchStats.avgLatencyMs)} ms` },
+                    { label: t('search.analyticsToday'), value: String(searchStats.today) },
+                  ].map(cell => (
+                    <div key={cell.label} className="rounded-2xl border px-3 py-2">
+                      <p className="text-[11px] uppercase tracking-wider text-muted-foreground">{cell.label}</p>
+                      <p className="mt-0.5 text-lg font-semibold tabular-nums">{cell.value}</p>
+                    </div>
+                  ))}
+                </div>
+              </Panel>
+            </>
+          )}
 
           <Panel icon={Server} title={t('analytics.requestsByProvider')}>
             {byPlatform.length === 0 ? (
