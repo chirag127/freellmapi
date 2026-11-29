@@ -18,7 +18,8 @@ function fakeRoute(provider: any) {
 }
 
 async function post(app: Express, path: string, body: any, key?: string, headers: Record<string, string> = {}) {
-  const server = app.listen(0);
+  const server = app.listen(0, '127.0.0.1');
+  if (!server.listening) await new Promise<void>(resolve => server.once('listening', () => resolve()));
   const addr = server.address() as any;
   const res = await fetch(`http://127.0.0.1:${addr.port}${path}`, {
     method: 'POST',
@@ -48,6 +49,30 @@ describe('POST /v1/responses (#96)', () => {
 
   it('rejects an invalid body (missing input) with 400', async () => {
     expect((await post(app, '/v1/responses', { model: 'auto' }, key)).status).toBe(400);
+  });
+
+  it('accepts Codex additional_tools metadata items', async () => {
+    mockRouteRequest.mockClear();
+    mockRouteRequest.mockReturnValue(fakeRoute({
+      async chatCompletion() {
+        return {
+          id: 'c', object: 'chat.completion', created: 0, model: 'fake-model',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        };
+      },
+      async *streamChatCompletion() { /* unused */ },
+    }));
+
+    const { status, text } = await post(app, '/v1/responses', {
+      input: [
+        { type: 'additional_tools', id: 'at_1', role: 'developer', tools: [{ type: 'shell' }] },
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+      ],
+      stream: false,
+    }, key);
+    expect(status).toBe(200);
+    expect(JSON.parse(text).output_text).toBe('ok');
   });
 
   // #118: image parts now translate to image_url content blocks, so an image
@@ -80,6 +105,44 @@ describe('POST /v1/responses (#96)', () => {
     expect(JSON.parse(text).output_text).toBe('a red circle');
     // routeRequest arg [3] is requireVision.
     expect(mockRouteRequest.mock.calls.at(-1)?.[3]).toBe(true);
+  });
+
+  it('forwards a declared x-freellm-task-type to the router as the task arg (#1127)', async () => {
+    mockRouteRequest.mockClear();
+    mockRouteRequest.mockReturnValue(fakeRoute({
+      async chatCompletion() {
+        return {
+          id: 'c', object: 'chat.completion', created: 0, model: 'fake-model',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        };
+      },
+      async *streamChatCompletion() { /* unused */ },
+    }));
+
+    const { status } = await post(app, '/v1/responses', { input: 'refactor this function' }, key, { 'x-freellm-task-type': 'code' });
+    expect(status).toBe(200);
+    // routeRequest arg [10] is the task type.
+    expect(mockRouteRequest.mock.calls.at(-1)?.[10]).toBe('code');
+  });
+
+  it('leaves the task arg undefined when no task header is sent (#1127)', async () => {
+    mockRouteRequest.mockClear();
+    mockRouteRequest.mockReturnValue(fakeRoute({
+      async chatCompletion() {
+        return {
+          id: 'c', object: 'chat.completion', created: 0, model: 'fake-model',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        };
+      },
+      async *streamChatCompletion() { /* unused */ },
+    }));
+
+    const { status } = await post(app, '/v1/responses', { input: 'hello there' }, key);
+    expect(status).toBe(200);
+    // routeRequest arg [10] is the task type; absent header ⇒ undefined ⇒ preset weights untouched.
+    expect(mockRouteRequest.mock.calls.at(-1)?.[10]).toBeUndefined();
   });
 
   it('rejects a file_id-only input_image with 422 before routing (no Files backend)', async () => {
@@ -140,7 +203,8 @@ describe('POST /v1/responses (#96)', () => {
   // #103: the x-api-key header (Anthropic wire format) must authenticate here
   // too, not just on /v1/chat/completions.
   it('accepts the unified key via the x-api-key header', async () => {
-    const server = app.listen(0);
+    const server = app.listen(0, '127.0.0.1');
+    if (!server.listening) await new Promise<void>(resolve => server.once('listening', () => resolve()));
     const addr = server.address() as any;
     const res = await fetch(`http://127.0.0.1:${addr.port}/v1/responses`, {
       method: 'POST',
@@ -200,6 +264,44 @@ describe('POST /v1/responses (#96)', () => {
     expect(completed).toContain('"output_text":"Hello"');
   });
 
+  it('stream: a turn cut off at the token limit ends as response.incomplete', async () => {
+    mockRouteRequest.mockReturnValue(fakeRoute({
+      async chatCompletion() { throw new Error('should not be called'); },
+      async *streamChatCompletion() {
+        yield { id: 'c', object: 'chat.completion.chunk', created: 0, model: 'fake-model', choices: [{ index: 0, delta: { role: 'assistant', content: 'Partial answ' }, finish_reason: null }] };
+        yield { id: 'c', object: 'chat.completion.chunk', created: 0, model: 'fake-model', choices: [{ index: 0, delta: {}, finish_reason: 'length' }] };
+      },
+    }));
+
+    const { status, text } = await post(app, '/v1/responses', { input: 'hi', stream: true }, key);
+    expect(status).toBe(200);
+    expect(text).not.toContain('event: response.completed');
+    const terminal = JSON.parse(text.split('event: response.incomplete\ndata: ')[1].split('\n')[0]);
+    expect(terminal.response).toMatchObject({
+      status: 'incomplete',
+      incomplete_details: { reason: 'max_output_tokens' },
+      output_text: 'Partial answ',
+    });
+    expect(terminal.response.output[0].status).toBe('incomplete');
+  });
+
+  it('non-stream: a turn cut off at the token limit is incomplete', async () => {
+    mockRouteRequest.mockReturnValue(fakeRoute({
+      async chatCompletion() {
+        return {
+          id: 'x', object: 'chat.completion', created: 0, model: 'fake-model',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'Partial answ' }, finish_reason: 'length' }],
+          usage: { prompt_tokens: 3, completion_tokens: 4, total_tokens: 7 },
+        };
+      },
+      async *streamChatCompletion() { /* unused */ },
+    }));
+
+    const { status, text } = await post(app, '/v1/responses', { input: 'hi', stream: false }, key);
+    expect(status).toBe(200);
+    expect(JSON.parse(text)).toMatchObject({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } });
+  });
+
   it('stream: records ttfb on the first reasoning token, not the first visible text (#764)', async () => {
     mockRouteRequest.mockReturnValue(fakeRoute({
       async chatCompletion() { throw new Error('should not be called'); },
@@ -224,6 +326,29 @@ describe('POST /v1/responses (#96)', () => {
     // ttfb must be the reasoning-head moment (well before the text token that
     // triggers the commit), not the flush time ≈ latency.
     expect(rows[0].ttfb_ms).toBeLessThan(rows[0].latency_ms - 250);
+    // The completed Response reports the thinking tokens truthfully instead of
+    // a hardcoded 0: 'thinking hard…' is 14 chars → ceil(14/4) = 4.
+    const completed = text.split('event: response.completed')[1];
+    const payload = JSON.parse(completed.slice(completed.indexOf('{')));
+    expect(payload.response.usage.output_tokens_details.reasoning_tokens).toBe(4);
+  });
+
+  it('non-stream: reports reasoning_tokens from the provider usage when advertised', async () => {
+    mockRouteRequest.mockReturnValue(fakeRoute({
+      async chatCompletion() {
+        return {
+          id: 'c', object: 'chat.completion', created: 0, model: 'fake-model',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'answer', reasoning_content: 'thinking' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 3, completion_tokens: 6, total_tokens: 9, completion_tokens_details: { reasoning_tokens: 2 } },
+        };
+      },
+      async *streamChatCompletion() { /* unused */ },
+    }));
+
+    const { status, text } = await post(app, '/v1/responses', { input: 'hi', stream: false }, key);
+    expect(status).toBe(200);
+    const body = JSON.parse(text);
+    expect(body.usage.output_tokens_details.reasoning_tokens).toBe(2);
   });
 
   it('stream: tool-call deltas produce function_call events with assembled arguments', async () => {
@@ -480,7 +605,10 @@ describe('POST /v1/responses model routing priority (#579)', () => {
     expect(status).toBe(200);
     const { preferredModelDbId, chain } = routingCall();
     expect(preferredModelDbId).toBe(stickyId);
-    expect(chain).toBeUndefined();
+    // Plain auto now threads the resolved active chain (parity with
+    // /v1/chat/completions), not a singleton pin.
+    expect(chain?.map(row => row.model_db_id)).toEqual(expect.arrayContaining([pinnedId, stickyId]));
+    expect(chain?.map(row => row.model_db_id)).not.toEqual([pinnedId]);
   });
 
   it('auto routing applies when there is neither an explicit model nor a sticky session', async () => {
@@ -491,7 +619,8 @@ describe('POST /v1/responses model routing priority (#579)', () => {
     expect(status).toBe(200);
     const { preferredModelDbId, chain } = routingCall();
     expect(preferredModelDbId).toBeUndefined();
-    expect(chain).toBeUndefined();
+    expect(chain?.map(row => row.model_db_id)).toEqual(expect.arrayContaining([pinnedId, stickyId]));
+    expect(chain?.map(row => row.model_db_id)).not.toEqual([pinnedId]);
   });
 
   it.each([

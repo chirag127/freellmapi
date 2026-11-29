@@ -70,11 +70,50 @@ function defaultCustomEndpointLabel(baseUrl: string): string {
 
 function insertKey(db: Db, baseUrl: string, secret: string, label: string | undefined): ResolvedEndpointKey {
   const { encrypted, iv, authTag } = encrypt(secret);
+  // A second credential joins the endpoint's group (#1176): the group names the
+  // endpoint, not the row, so a new key must not land back in the "Custom" pile.
   const r = db.prepare(`
-    INSERT INTO api_keys (platform, label, encrypted_key, iv, auth_tag, status, enabled, base_url)
-    VALUES ('custom', ?, ?, ?, ?, 'unknown', 1, ?)
-  `).run(label ?? defaultCustomEndpointLabel(baseUrl), encrypted, iv, authTag, baseUrl);
+    INSERT INTO api_keys (platform, label, encrypted_key, iv, auth_tag, status, enabled, base_url, group_label)
+    VALUES ('custom', ?, ?, ?, ?, 'unknown', 1, ?, ?)
+  `).run(label ?? defaultCustomEndpointLabel(baseUrl), encrypted, iv, authTag, baseUrl, customEndpointGroup(db, baseUrl));
   return { keyId: Number(r.lastInsertRowid), storedKey: secret, created: true };
+}
+
+// ── Endpoint groups (#1176) ──────────────────────────────────────────────────
+// An operator-chosen label that sorts custom endpoints into named groups on the
+// Keys page AND lets a request pin a model to that group: `custom:<model>#<group>`
+// routes across every endpoint in the group serving that model (see
+// model-groups.ts). NULL is the legacy single "Custom" group.
+//
+// The label belongs to the ENDPOINT (base_url), like models do (#640): every key
+// in an endpoint's pool carries the same value, so moving one key moves them all
+// and a model can never sit in two groups at once.
+
+/** Trim and collapse whitespace; blank means "no group" (null). */
+export function normalizeGroupLabel(raw: string | null | undefined): string | null {
+  const label = (raw ?? '').trim().replace(/\s+/g, ' ');
+  return label || null;
+}
+
+/** The group an endpoint's keys carry, or null when it has none. */
+export function customEndpointGroup(db: Db, baseUrl: string): string | null {
+  const row = db.prepare(`
+    SELECT group_label FROM api_keys
+     WHERE platform = 'custom' AND base_url = ? AND group_label IS NOT NULL
+     ORDER BY id LIMIT 1
+  `).get(baseUrl) as { group_label: string } | undefined;
+  return row?.group_label ?? null;
+}
+
+/**
+ * Put the endpoint `keyId` belongs to into `label` (null = back to "Custom"),
+ * across its whole key pool. Returns the number of key rows updated.
+ */
+export function setCustomEndpointGroup(db: Db, keyId: number, label: string | null): number {
+  const ids = [...customEndpointKeyIds(db, keyId)];
+  const placeholders = ids.map(() => '?').join(', ');
+  return db.prepare(`UPDATE api_keys SET group_label = ? WHERE platform = 'custom' AND id IN (${placeholders})`)
+    .run(label, ...ids).changes;
 }
 
 /**
@@ -168,4 +207,46 @@ export function siblingEndpointKeyId(db: Db, keyId: number, baseUrl: string | nu
      ORDER BY id LIMIT 1
   `).get(baseUrl, keyId) as { id: number } | undefined;
   return row?.id ?? null;
+}
+
+export interface CustomEndpointCredential {
+  keyId: number;
+  baseUrl: string;
+  /** Decrypted secret, or null when the row's ciphertext cannot be decrypted. */
+  apiKey: string | null;
+}
+
+/**
+ * Every ENABLED custom endpoint, one entry per distinct base_url, carrying its
+ * first stored credential. Used by the scheduled model sync (#674/#663/#656)
+ * to refresh model lists unattended: the manual route asks the operator for a
+ * key mid-typing, but a scheduled pass can only use what the endpoint already
+ * has on record.
+ *
+ * Disabled keys are excluded: turning an endpoint off means "stop using this",
+ * so an unattended pass must not keep polling it and registering new (enabled)
+ * model rows behind the operator's back.
+ */
+export function listCustomEndpoints(db: Db): CustomEndpointCredential[] {
+  const rows = db.prepare(`
+    SELECT base_url, id, encrypted_key, iv, auth_tag
+      FROM api_keys
+     WHERE platform = 'custom' AND base_url IS NOT NULL AND enabled = 1
+     ORDER BY base_url, id
+  `).all() as Array<{
+    base_url: string;
+    id: number;
+    encrypted_key: string;
+    iv: string;
+    auth_tag: string;
+  }>;
+
+  const seen = new Set<string>();
+  const out: CustomEndpointCredential[] = [];
+  for (const row of rows) {
+    if (seen.has(row.base_url)) continue;
+    seen.add(row.base_url);
+    out.push({ keyId: row.id, baseUrl: row.base_url, apiKey: plaintextOf(row) });
+  }
+  return out;
 }

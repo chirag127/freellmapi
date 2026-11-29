@@ -13,7 +13,8 @@ import { mintDashboardToken } from '../helpers/auth.js';
 let dashToken = '';
 
 async function exportText(app: Express, format: string): Promise<string> {
-  const server = app.listen(0);
+  const server = app.listen(0, '127.0.0.1');
+  if (!server.listening) await new Promise<void>(resolve => server.once('listening', () => resolve()));
   const addr = server.address() as { port: number };
   const res = await fetch(`http://127.0.0.1:${addr.port}/api/keys/export?format=${format}`, {
     headers: { Authorization: `Bearer ${dashToken}`, 'x-reauth-password': 'password123' },
@@ -24,7 +25,8 @@ async function exportText(app: Express, format: string): Promise<string> {
 }
 
 async function importFile(app: Express, filename: string, content: string) {
-  const server = app.listen(0);
+  const server = app.listen(0, '127.0.0.1');
+  if (!server.listening) await new Promise<void>(resolve => server.once('listening', () => resolve()));
   const addr = server.address() as { port: number };
   const form = new FormData();
   form.append('file', new Blob([content], { type: 'text/plain' }), filename);
@@ -39,7 +41,8 @@ async function importFile(app: Express, filename: string, content: string) {
 }
 
 async function listKeys(app: Express) {
-  const server = app.listen(0);
+  const server = app.listen(0, '127.0.0.1');
+  if (!server.listening) await new Promise<void>(resolve => server.once('listening', () => resolve()));
   const addr = server.address() as { port: number };
   const res = await fetch(`http://127.0.0.1:${addr.port}/api/keys`, {
     headers: { Authorization: `Bearer ${dashToken}` },
@@ -118,6 +121,27 @@ describe('#687 custom endpoints survive an export/import round trip', () => {
     expect(body.errors).toEqual([]);
 
     expect(snapshot()).toEqual(before);
+  });
+
+  it.each(['csv', 'json'])('a %s export keeps awkward labels and secrets intact on re-import', async (format) => {
+    getDb().prepare('DELETE FROM api_keys').run();
+    // '=' in a label used to split the stored rawKey in the wrong place,
+    // truncating the label and prepending its tail to the secret. The export's
+    // formula guard also writes =/+/-/@ labels with a leading quote.
+    addKey('groq', 'gsk-eq', 'team=alpha');
+    addKey('groq', 'gsk-formula', '=HYPERLINK("x")');
+    addKey('google', 'goog-comma', 'work, "primary"');
+    addKey('google', 'goog-dash', '-backup');
+    const labelled = () => (getDb().prepare('SELECT platform, label, encrypted_key, iv, auth_tag FROM api_keys').all() as any[])
+      .map(r => `${r.platform}|${r.label}|${decrypt(r.encrypted_key, r.iv, r.auth_tag)}`)
+      .sort();
+    const before = labelled();
+    const text = await exportText(app, format);
+
+    getDb().prepare('DELETE FROM api_keys').run();
+    const { body } = await importFile(app, `keys.${format}`, text);
+    expect(body.errors).toEqual([]);
+    expect(labelled()).toEqual(before);
   });
 
   it('a custom key with no base_url is skipped rather than orphaned', async () => {

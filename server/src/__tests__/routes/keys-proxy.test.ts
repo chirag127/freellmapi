@@ -9,7 +9,8 @@ import { mintDashboardToken, isGatedApiPath } from '../helpers/auth.js';
 let dashToken = '';
 
 async function request(app: Express, method: string, path: string, body?: any) {
-  const server = app.listen(0);
+  const server = app.listen(0, '127.0.0.1');
+  if (!server.listening) await new Promise<void>(resolve => server.once('listening', () => resolve()));
   const addr = server.address() as any;
   const url = `http://127.0.0.1:${addr.port}${path}`;
 
@@ -72,9 +73,13 @@ describe('Keys API — per-key proxy override (#590)', () => {
       expect(row.proxy_iv).toBeTruthy();
       expect(row.proxy_auth_tag).toBeTruthy();
       // Nothing recognisable survives in the column: not the password, not the
-      // username, not the host, not even the scheme.
+      // username, not the host, not even the scheme. Every string here must
+      // contain at least one non-hex character: the column is lowercase hex,
+      // so a pure-digit fragment like the port "1080" can appear in the
+      // ciphertext by chance (~1 in 700 runs) without being a leak — asserting
+      // it made this test flaky (CI reroll on PR #1601).
       const stored = String(row.proxy_encrypted);
-      for (const secret of ['hunter2', 'alice', 'proxy.internal', 'socks5h', '1080']) {
+      for (const secret of ['hunter2', 'alice', 'proxy.internal', 'socks5h']) {
         expect(stored).not.toContain(secret);
       }
       // ...and it round-trips.

@@ -10,7 +10,19 @@ import { FieldError } from '@/components/ui/field-error'
 import type { ApiKey, Platform } from '../../../../shared/types'
 import { useI18n } from '@/i18n'
 import { toast } from '@/lib/toast'
-import { GetKeyLink, PLATFORMS } from './shared'
+import type { FallbackEntry } from '@/lib/routing'
+import { scopeCandidates, shouldOfferModelPicker, type ScopeCandidate } from '@/lib/model-scope-selection'
+import { SEARCH_PROVIDERS } from '@/lib/search'
+import { GetKeyLink, LISTED_PLATFORMS, PLATFORMS } from './shared'
+
+/** A key that just landed, plus the models the picker should offer for it.
+ *  Only produced when the picker is actually worth showing (#657) — otherwise
+ *  the add stays as silent as it has always been. */
+export interface AddedKeyScopeOffer {
+  keyId: number
+  platformLabel: string
+  candidates: ScopeCandidate[]
+}
 
 // The "Provider key" pane of the Add key dialog: paste a credential for a known
 // provider. Extracted verbatim from the old inline KeysPage form so all field
@@ -19,7 +31,10 @@ import { GetKeyLink, PLATFORMS } from './shared'
 // `initialPlatform` preselects the provider (checklist-chip entry); the field
 // stays editable. The dialog remounts this pane per open, so a plain initial
 // state is enough.
-export function AddKeyForm({ onSuccess, initialPlatform }: { onSuccess: () => void; initialPlatform?: Platform }) {
+//
+// `onSuccess` may carry a scope offer for the key that was just added; the
+// dialog owns that follow-up because this pane unmounts the moment it closes.
+export function AddKeyForm({ onSuccess, initialPlatform }: { onSuccess: (offer?: AddedKeyScopeOffer) => void; initialPlatform?: Platform }) {
   const { t } = useI18n()
   const queryClient = useQueryClient()
   const [platform, setPlatform] = useState<Platform | ''>(initialPlatform ?? '')
@@ -44,17 +59,51 @@ export function AddKeyForm({ onSuccess, initialPlatform }: { onSuccess: () => vo
     queryKey: ['keys'],
     queryFn: () => apiFetch('/api/keys'),
   })
-  const addedPlatforms = useMemo(() => new Set(keys.map(k => k.platform)), [keys])
+  const addedPlatforms = useMemo(() => new Set<string>(keys.map(k => k.platform)), [keys])
   const [hideAdded, setHideAdded] = useState(false)
 
+  // #657 post-add scope picker: the platform's model list. This is the same
+  // ['fallback'] query the Models page, the fallback chain and the command
+  // palette already run — react-query dedupes it, so opening this pane costs at
+  // most one GET that the rest of the dashboard was going to make anyway. That
+  // is why the picker needs no new endpoint and no widening of POST /api/keys
+  // (whose response only carries a model COUNT, not the ids). An empty or
+  // still-loading list simply means no picker, which is the old behaviour.
+  const { data: catalog = [] } = useQuery<FallbackEntry[]>({
+    queryKey: ['fallback'],
+    queryFn: () => apiFetch('/api/fallback'),
+  })
+
+  // Whether the key that just landed is worth offering the picker for, and the
+  // rows to offer. Anything missing — no id back, a keyless sentinel, a catalog
+  // too small or not loaded — returns undefined, and the add stays silent.
+  function scopeOffer(keyId: number | undefined, added: string, key: string): AddedKeyScopeOffer | undefined {
+    if (typeof keyId !== 'number') return undefined
+    const provider = PLATFORMS.find(p => p.value === added)
+    // An anonymous row on a key-optional gateway is excluded from scope editing
+    // on the key row too: no credential means nothing was bought per model
+    // group. A real key saved there is an ordinary key (#1331).
+    if (!provider || (provider.keyless && !key.trim())) return undefined
+    const candidates = scopeCandidates(catalog, added)
+    if (!shouldOfferModelPicker(candidates)) return undefined
+    return { keyId, platformLabel: provider.label, candidates }
+  }
+
+  // Search providers (#1174) lead the list under their own heading: they hold
+  // keys like any provider but never serve chat, so they must not read as one
+  // more model host further down.
   const platformOptions = useMemo(
-    () => PLATFORMS
+    () => [
+      ...SEARCH_PROVIDERS.map(p => ({ ...p, group: t('search.pickerSearch') })),
+      ...LISTED_PLATFORMS.map(p => ({ ...p, group: t('search.pickerModels') })),
+    ]
       // The selected provider always stays listed, so hiding added ones never
       // blanks out the trigger label.
       .filter(p => !hideAdded || !addedPlatforms.has(p.value) || p.value === platform)
       .map(p => ({
         value: p.value,
         label: p.label,
+        group: p.group,
         sub: addedPlatforms.has(p.value) ? t('keys.discoverAlreadyAdded') : undefined,
       })),
     [hideAdded, addedPlatforms, platform, t],
@@ -63,8 +112,8 @@ export function AddKeyForm({ onSuccess, initialPlatform }: { onSuccess: () => vo
   const addKey = useMutation({
     meta: { silenceToast: true },
     mutationFn: (body: { platform: string; key: string; label?: string }) =>
-      apiFetch<{ notice?: string | null }>('/api/keys', { method: 'POST', body: JSON.stringify(body) }),
-    onSuccess: (data) => {
+      apiFetch<{ id: number; notice?: string | null }>('/api/keys', { method: 'POST', body: JSON.stringify(body) }),
+    onSuccess: (data, variables) => {
       queryClient.invalidateQueries({ queryKey: ['keys'] })
       queryClient.invalidateQueries({ queryKey: ['health'] })
       queryClient.invalidateQueries({ queryKey: ['fallback'] })
@@ -74,7 +123,7 @@ export function AddKeyForm({ onSuccess, initialPlatform }: { onSuccess: () => vo
       // current catalog tier yet (#438) — surfaced as a toast now that the
       // dialog closes on success.
       if (data?.notice) toast.info(data.notice)
-      onSuccess()
+      onSuccess(scopeOffer(data?.id, variables.platform, variables.key))
     },
   })
 
@@ -96,9 +145,11 @@ export function AddKeyForm({ onSuccess, initialPlatform }: { onSuccess: () => vo
   })
 
   const needsAccountId = platform === 'cloudflare'
-  const isKeyless = PLATFORMS.find(p => p.value === platform)?.keyless ?? false
-  // Cloudflare pairs each token with an account id, and keyless providers have
-  // nothing to paste, so neither can take a list.
+  // Key-optional providers (Kilo, OVH, AI Horde) work anonymously, but accept a
+  // real key too (#1331): the field stays editable and may be left blank.
+  const isKeyless = [...SEARCH_PROVIDERS, ...PLATFORMS].find(p => p.value === platform)?.keyless ?? false
+  // Cloudflare pairs each token with an account id, and a key-optional
+  // provider keeps a single anonymous row, so neither takes a list.
   const canPasteSeveral = !isKeyless && !needsAccountId
   const severalMode = several && canPasteSeveral
   // One per line or comma-separated, deduped, blanks dropped.
@@ -128,8 +179,9 @@ export function AddKeyForm({ onSuccess, initialPlatform }: { onSuccess: () => vo
       })
       return
     }
-    // Keyless providers submit an empty key; the backend stores a sentinel.
-    const key = isKeyless ? '' : (needsAccountId ? `${accountId}:${apiKey}` : apiKey)
+    // A blank key on a key-optional provider enables its anonymous tier; the
+    // backend stores a sentinel and sends no Authorization header.
+    const key = isKeyless ? apiKey.trim() : (needsAccountId ? `${accountId}:${apiKey}` : apiKey)
     addKey.mutate({ platform, key, label: label || undefined })
   }
 
@@ -166,7 +218,7 @@ export function AddKeyForm({ onSuccess, initialPlatform }: { onSuccess: () => vo
           />
           {addAttempted && <FieldError error={platformError} />}
           {(() => {
-            const sel = PLATFORMS.find(p => p.value === platform)
+            const sel = [...SEARCH_PROVIDERS, ...PLATFORMS].find(p => p.value === platform)
             return sel?.url ? <div className="pt-0.5"><GetKeyLink url={sel.url} /></div> : null
           })()}
         </div>
@@ -208,18 +260,17 @@ export function AddKeyForm({ onSuccess, initialPlatform }: { onSuccess: () => vo
           ) : (
             <Input
               type="password"
-              value={isKeyless ? '' : apiKey}
+              value={apiKey}
               onChange={e => setApiKey(e.target.value)}
-              placeholder={isKeyless ? t('keys.noKeyNeededPlaceholder') : (needsAccountId ? t('keys.bearerTokenPlaceholder') : t('keys.pasteKeyPlaceholder'))}
+              placeholder={isKeyless ? t('keys.keyOptionalPlaceholder') : (needsAccountId ? t('keys.bearerTokenPlaceholder') : t('keys.pasteKeyPlaceholder'))}
               className="font-mono text-xs"
-              disabled={isKeyless}
               aria-invalid={addAttempted && !!keyError}
             />
           )}
           {addAttempted && <FieldError error={keyError} />}
           {isKeyless && (
             <p className="text-[11px] text-muted-foreground">
-              {t('keys.keylessHint')}
+              {t('keys.keyOptionalHint')}
             </p>
           )}
         </div>
@@ -237,7 +288,7 @@ export function AddKeyForm({ onSuccess, initialPlatform }: { onSuccess: () => vo
                 ? t('keys.adding')
                 : severalMode && keyList.length > 1
                   ? t('keys.importSelected', { count: keyList.length })
-                  : isKeyless ? t('keys.enable') : t('keys.addKey')}
+                  : isKeyless && !apiKey.trim() ? t('keys.enable') : t('keys.addKey')}
             </Button>
           </div>
         </div>
