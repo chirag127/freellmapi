@@ -14,7 +14,8 @@ import { mintDashboardToken } from '../helpers/auth.js';
 let dashToken = '';
 
 async function request(app: Express, path: string, body: any, extraHeaders: Record<string, string> = {}) {
-  const server = app.listen(0);
+  const server = app.listen(0, '127.0.0.1');
+  if (!server.listening) await new Promise<void>(resolve => server.once('listening', () => resolve()));
   const addr = server.address() as any;
   const res = await fetch(`http://127.0.0.1:${addr.port}${path}`, {
     method: 'POST',
@@ -93,7 +94,7 @@ describe('Anthropic document blocks', () => {
   afterEach(() => vi.restoreAllMocks());
 
   it('refuses a base64 PDF with an actionable error instead of answering without it', async () => {
-    const captured = mockJson(OK_RESPONSE);
+    mockJson(OK_RESPONSE);
 
     const { status, body } = await request(app, '/v1/messages', {
       model: 'claude-sonnet-4-5',

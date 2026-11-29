@@ -1,3 +1,4 @@
+import dns from 'node:dns';
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
 import type { Express } from 'express';
 import { createApp } from '../../app.js';
@@ -14,7 +15,8 @@ const realFetch = globalThis.fetch;
 let dashToken = '';
 
 async function post(app: Express, path: string, body: unknown) {
-  const server = app.listen(0);
+  const server = app.listen(0, '127.0.0.1');
+  if (!server.listening) await new Promise<void>(resolve => server.once('listening', () => resolve()));
   const addr = server.address() as { port: number };
   const res = await realFetch(`http://127.0.0.1:${addr.port}${path}`, {
     method: 'POST',
@@ -27,7 +29,8 @@ async function post(app: Express, path: string, body: unknown) {
 }
 
 async function previewFile(app: Express, filename: string, content: string) {
-  const server = app.listen(0);
+  const server = app.listen(0, '127.0.0.1');
+  if (!server.listening) await new Promise<void>(resolve => server.once('listening', () => resolve()));
   const addr = server.address() as { port: number };
   const form = new FormData();
   form.append('files', new Blob([content], { type: 'text/plain' }), filename);
@@ -71,6 +74,12 @@ describe('POST /api/keys/import-selected — model lists (#382)', () => {
   });
 
   beforeEach(() => {
+    // proxyFetch runs the SSRF guard for 'custom' endpoints, which does a real
+    // DNS lookup of the fake relay.example.com host. CI resolvers can take
+    // seconds on that NXDOMAIN — past the 5s test timeout — and the abandoned
+    // handler then leaks a fetch call into the next test's mock. Fail the
+    // lookup immediately; the guard treats an unresolvable host as allowed.
+    vi.spyOn(dns.promises, 'lookup').mockRejectedValue(new Error('dns disabled in tests'));
     const db = getDb();
     db.prepare("DELETE FROM fallback_config WHERE model_db_id IN (SELECT id FROM models WHERE platform = 'custom')").run();
     db.prepare("DELETE FROM models WHERE platform = 'custom'").run();
