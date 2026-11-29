@@ -156,6 +156,23 @@ describe('isDailyQuotaExhaustedError + midnight benching (drift: 90s cooldown on
     expect(isDailyQuotaExhaustedError(new Error('503 Service Unavailable'))).toBe(false);
   });
 
+  // Live Groq bodies (2026-09-29): every limit error ends with the same
+  // "Upgrade to Dev Tier today" upsell, which used to read as a daily marker.
+  const GROQ_UPSELL = 'Need more tokens? Upgrade to Dev Tier today at https://console.groq.com/settings/billing';
+
+  it('does not read Groq\'s "Upgrade to Dev Tier today" upsell as a daily quota', () => {
+    const tooLarge = Object.assign(new Error(`Groq API error 413: Request too large for model \`openai/gpt-oss-20b\` in organization \`org_x\` service tier \`on_demand\` on tokens per minute (TPM): Limit 8000, Requested 12122, please reduce your message size and try again. ${GROQ_UPSELL}`), { status: 413 });
+    const perMinute = Object.assign(new Error(`Groq API error 429: Rate limit reached for model \`openai/gpt-oss-120b\` in organization \`org_x\` service tier \`on_demand\` on tokens per minute (TPM): Limit 8000, Used 6000, Requested 4000. Please try again in 15s. ${GROQ_UPSELL}`), { status: 429 });
+    expect(isDailyQuotaExhaustedError(tooLarge)).toBe(false);
+    expect(classifyAttemptError(tooLarge)).toBe('context_too_large');
+    expect(isDailyQuotaExhaustedError(perMinute)).toBe(false);
+  });
+
+  it('still flags a Groq requests-per-day 429 that carries the upsell', () => {
+    const perDay = Object.assign(new Error(`Groq API error 429: Rate limit reached for model \`llama-3.3-70b-versatile\` in organization \`org_x\` service tier \`on_demand\` on requests per day (RPD): Limit 1000, Used 1000, Requested 1. Please try again in 1m26s. Need more requests? Upgrade to Dev Tier today at https://console.groq.com/settings/billing`), { status: 429 });
+    expect(isDailyQuotaExhaustedError(perDay)).toBe(true);
+  });
+
   it('cooldownForError benches a daily-allocation 429 until the next UTC midnight', () => {
     const route = fakeRoute();
     const err = Object.assign(new Error('you have used up your daily free allocation of 10,000 neurons'), { status: 429 });
@@ -180,6 +197,29 @@ describe('isDailyQuotaExhaustedError + midnight benching (drift: 90s cooldown on
       { status: 429, retryAfterMs },
     );
     expect(cooldownForError(route, err)).toBe(retryAfterMs);
+  });
+});
+
+describe('recordRetryableFailure context-length rejection (#1479)', () => {
+  it('learns the reported window and rules the model out without a cooldown or penalty', () => {
+    const modelDbId = getDb().prepare(
+      `INSERT INTO models (platform, model_id, display_name, intelligence_rank, speed_rank, context_window)
+       VALUES ('fake', ?, 'Fake', 50, 50, 1000000)`,
+    ).run(`ctx-${keySeq}`).lastInsertRowid as number;
+    const route = fakeRoute({ modelDbId });
+    const state = newFallbackState();
+    const err = Object.assign(
+      new Error("OpenRouter API error 400: This endpoint's maximum context length is 262144 tokens. However, you requested about 404225 tokens (396033 of text input, 8192 in the output)."),
+      { status: 400 },
+    );
+    recordRetryableFailure(route, err, state);
+
+    expect(state.skipModels.has(modelDbId)).toBe(true);
+    const window = (getDb().prepare('SELECT context_window FROM models WHERE id = ?').get(modelDbId) as { context_window: number }).context_window;
+    expect(window).toBe(262144);
+    const cooldown = getDb().prepare('SELECT 1 FROM rate_limit_cooldowns WHERE platform = ? AND key_id = ?').get('fake', route.keyId);
+    expect(cooldown).toBeUndefined();
+    expect(getAllPenalties().some(p => p.modelDbId === modelDbId)).toBe(false);
   });
 });
 
